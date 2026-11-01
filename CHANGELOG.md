@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.6.0] - 2026-11-01
+
+### Breaking
+
+- Requires `ruts` 0.13.
+
 ## [0.5.0] - 2026-10-28
 
 ### Breaking
