@@ -3,12 +3,41 @@ use ruts::store::Ttl;
 use std::collections::HashSet;
 
 /// Default header read in direct-key mode.
-const DEFAULT_IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
+const DEFAULT_IDEMPOTENCY_KEY_HEADER: HeaderName = HeaderName::from_static("idempotency-key");
 
 #[derive(Clone, Debug)]
 pub(crate) enum CacheKeySource {
     Hash,
-    Header(String),
+    Header(HeaderName),
+}
+
+/// Controls which tier(s) of a [`ruts::store::layered::LayeredStore`] store
+/// cached idempotent responses.
+///
+/// Requires the `layered-store` feature.
+#[cfg(feature = "layered-store")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayeredCachePolicy {
+    /// Store in both tiers: cold uses the effective response TTL and hot is
+    /// capped at `hot_cache_ttl` (bounded by the effective response TTL).
+    HotCacheTtl(Ttl),
+    /// Store only in the cold tier without touching the hot store on writes,
+    /// and never warm into the hot tier on reads.
+    ColdOnly,
+    /// Store only in the hot tier without touching the cold store on writes.
+    HotOnly,
+}
+
+#[cfg(feature = "layered-store")]
+impl LayeredCachePolicy {
+    /// Creates a [`LayeredCachePolicy::HotCacheTtl`] from seconds.
+    ///
+    /// # Panics
+    ///
+    /// If `seconds` is outside `0..=i32::MAX`.
+    pub fn hot_cache_ttl(seconds: i64) -> Self {
+        Self::HotCacheTtl(ttl_from_secs(seconds))
+    }
 }
 
 /// Configuration options for the idempotency layer.
@@ -43,8 +72,6 @@ pub struct IdempotentOptions {
     pub(crate) max_body_size: usize,
     pub(crate) max_cached_response_size: usize,
     pub(crate) body_cache_ttl: Ttl,
-    #[cfg(feature = "layered-store")]
-    pub(crate) layered_hot_cache_ttl: Option<Ttl>,
 }
 
 impl IdempotentOptions {
@@ -108,8 +135,8 @@ impl IdempotentOptions {
     /// Defaults to 1 MB. A larger response is returned to the client but not cached, so a
     /// repeat of the same request re-runs the handler.
     ///
-    /// Responses whose length is not known before reading them; a stream, or anything else
-    /// sent without a `content-length` are never cached, at any limit.
+    /// Responses whose length is not known before reading them — a stream, or anything else
+    /// sent without a `content-length` — are never cached, at any limit.
     pub fn max_cached_response_size(mut self, bytes: usize) -> Self {
         self.max_cached_response_size = bytes;
         self
@@ -123,9 +150,10 @@ impl IdempotentOptions {
 
     /// Adds a header with a specific value to be ignored when calculating the request hash.
     ///
-    /// If the header exists with a different value, it will still be included in the hash.
+    /// Can be called multiple times for the same header name to ignore multiple values.
+    /// If the header exists with any other value, it will still be included in the hash.
     pub fn ignore_header_with_value(mut self, name: HeaderName, value: HeaderValue) -> Self {
-        self.ignored_header_values.insert(name, value);
+        self.ignored_header_values.append(name, value);
         self
     }
 
@@ -154,7 +182,7 @@ impl IdempotentOptions {
     /// Configures the middleware to use a request header's value directly as the idempotency key.
     ///
     /// When this option is enabled, the middleware will **not** hash any part of the request.
-    /// Instead, it will look for the specified header (default: "idempotency-key") and use its
+    /// Instead, it will look for the specified header (default: `"idempotency-key"`) and use its
     /// value as the unique key for cache lookups.
     ///
     /// This is the most performant method and improves debuggability, as the client-provided key
@@ -179,17 +207,22 @@ impl IdempotentOptions {
     /// Note that in this mode deduplication is advisory: the client chooses the key, so it
     /// also chooses whether two requests are treated as the same operation. Hashing mode
     /// derives the key from the request itself, which a sender cannot opt out of.
+    ///
+    /// # Panics
+    ///
+    /// If `header_name` is `Some` and is not a valid HTTP header name.
     pub fn use_idempotency_key_header(
         mut self,
         header_name: Option<&str>,
         require_header: bool,
     ) -> Self {
+        let name = match header_name {
+            Some(name) => HeaderName::from_bytes(name.as_bytes())
+                .unwrap_or_else(|_| panic!("`{name}` is not a valid header name")),
+            None => DEFAULT_IDEMPOTENCY_KEY_HEADER,
+        };
         self.require_idempotency_key = require_header;
-        self.key_source = CacheKeySource::Header(
-            header_name
-                .unwrap_or(DEFAULT_IDEMPOTENCY_KEY_HEADER)
-                .to_string(),
-        );
+        self.key_source = CacheKeySource::Header(name);
         self
     }
 
@@ -205,20 +238,6 @@ impl IdempotentOptions {
             .unwrap_or_else(|_| panic!("`{name}` is not a valid header name"));
         self
     }
-
-    /// When used with `ruts`'s `LayeredStore`, this sets the desired caching
-    /// strategy for the idempotent response.
-    ///
-    /// This requires the `layered-store` feature.
-    ///
-    /// # Panics
-    ///
-    /// If `hot_cache_ttl_secs` is outside `0..=i32::MAX`.
-    #[cfg(feature = "layered-store")]
-    pub fn layered_cache_config(mut self, hot_cache_ttl_secs: i64) -> Self {
-        self.layered_hot_cache_ttl = Some(ttl_from_secs(hot_cache_ttl_secs));
-        self
-    }
 }
 
 /// Validated up front so that a bad value fails at startup, not on every request.
@@ -229,68 +248,50 @@ fn ttl_from_secs(seconds: i64) -> Ttl {
 
 impl Default for IdempotentOptions {
     fn default() -> Self {
-        let mut options = Self {
+        Self {
             key_source: CacheKeySource::Hash,
             require_idempotency_key: false,
             replay_header_name: HeaderName::from_static("idempotency-replayed"),
             body_cache_ttl: ttl_from_secs(60 * 5), // 5 mins default
             ignore_body: false,
-            ignored_req_headers: HashSet::new(),
+            ignored_req_headers: HashSet::from([
+                HeaderName::from_static("user-agent"),
+                HeaderName::from_static("cache-control"),
+                HeaderName::from_static("connection"),
+                HeaderName::from_static("cookie"),
+                HeaderName::from_static("host"),
+                HeaderName::from_static("pragma"),
+                HeaderName::from_static("referer"),
+                HeaderName::from_static("sec-fetch-dest"),
+                HeaderName::from_static("sec-fetch-mode"),
+                HeaderName::from_static("sec-fetch-site"),
+                HeaderName::from_static("sec-ch-ua"),
+                HeaderName::from_static("sec-ch-ua-mobile"),
+                HeaderName::from_static("sec-ch-ua-platform"),
+            ]),
             ignored_header_values: HeaderMap::new(),
-            ignored_res_status_codes: HashSet::new(),
+            ignored_res_status_codes: HashSet::from([
+                StatusCode::BAD_GATEWAY,
+                StatusCode::BAD_REQUEST,
+                StatusCode::FORBIDDEN,
+                StatusCode::GATEWAY_TIMEOUT,
+                StatusCode::LENGTH_REQUIRED,
+                StatusCode::METHOD_NOT_ALLOWED,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                StatusCode::URI_TOO_LONG,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::REQUEST_TIMEOUT,
+                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::TOO_MANY_REQUESTS,
+                StatusCode::UNAUTHORIZED,
+            ]),
             ignore_all_headers: false,
             max_body_size: 2 * 1024 * 1024,
             max_cached_response_size: 1024 * 1024,
-            #[cfg(feature = "layered-store")]
-            layered_hot_cache_ttl: None,
-        };
-
-        let default_ignored_headers = [
-            "user-agent",
-            "cache-control",
-            "connection",
-            "cookie",
-            "host",
-            "pragma",
-            "referer",
-            "sec-fetch-dest",
-            "sec-fetch-mode",
-            "sec-fetch-site",
-            "sec-ch-ua",
-            "sec-ch-ua-mobile",
-            "sec-ch-ua-platform",
-        ];
-
-        for header in default_ignored_headers {
-            options
-                .ignored_req_headers
-                .insert(HeaderName::from_static(header));
         }
-
-        let default_ignored_status_codes = [
-            StatusCode::BAD_GATEWAY,
-            StatusCode::BAD_REQUEST,
-            StatusCode::FORBIDDEN,
-            StatusCode::GATEWAY_TIMEOUT,
-            StatusCode::LENGTH_REQUIRED,
-            StatusCode::METHOD_NOT_ALLOWED,
-            StatusCode::PAYLOAD_TOO_LARGE,
-            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            StatusCode::URI_TOO_LONG,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            StatusCode::REQUEST_TIMEOUT,
-            StatusCode::SERVICE_UNAVAILABLE,
-            StatusCode::TOO_MANY_REQUESTS,
-            StatusCode::UNAUTHORIZED,
-        ];
-
-        for status_code in default_ignored_status_codes {
-            options.ignored_res_status_codes.insert(status_code);
-        }
-
-        options
     }
 }
 
@@ -336,5 +337,26 @@ mod tests {
             .cache_response_status_code(StatusCode::UNPROCESSABLE_ENTITY);
 
         assert!(is_cached(&options, StatusCode::UNPROCESSABLE_ENTITY));
+    }
+
+    #[test]
+    #[should_panic(expected = "is not a valid header name")]
+    fn test_invalid_idempotency_key_header_panics() {
+        let _ = IdempotentOptions::default().use_idempotency_key_header(Some("bad header"), true);
+    }
+
+    #[test]
+    fn test_ignore_header_with_value_keeps_multiple_values() {
+        let name = HeaderName::from_static("x-env");
+        let options = IdempotentOptions::default()
+            .ignore_header_with_value(name.clone(), HeaderValue::from_static("dev"))
+            .ignore_header_with_value(name.clone(), HeaderValue::from_static("staging"));
+
+        let values: Vec<_> = options
+            .ignored_header_values
+            .get_all(&name)
+            .iter()
+            .collect();
+        assert_eq!(values, ["dev", "staging"]);
     }
 }
