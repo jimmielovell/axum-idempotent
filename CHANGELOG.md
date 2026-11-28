@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.7.0] - 2026-11-28
+
+### Breaking
+
+- Requires `ruts` 0.14.
+- Replaced `IdempotentOptions::layered_cache_config(secs)` with
+  `IdempotentLayer::with_layered_policy(LayeredCachePolicy)` (behind
+  `layered-store`), supporting `HotCacheTtl`, `ColdOnly`, and `HotOnly` and
+  enforced at compile time to apply only to `LayeredStore` backends.
+- `use_idempotency_key_header` now validates `header_name` as an HTTP
+  `HeaderName` at startup (panicking on invalid names, matching
+  `replay_header_name`).
+
+### Fixed
+
+- `ignore_header_with_value` now preserves multiple ignored values for the same
+  header name instead of overwriting earlier ones.
+- `expire_after(0)` (or a `0` session cookie `max_age`) now skips request
+  hashing, store lookup, and response buffering/serialization instead of running
+  the full pipeline only to pass `Ttl::ZERO`.
+- `bytes_to_response` now rejects cached entries with trailing bytes past the
+  body.
+- Marked the `README.md` server example as `rust,no_run` so `cargo test --doc`
+  no longer hangs binding port 3000.
+- Checked `u32` length conversions in `response_to_bytes` instead of truncating
+  with `as u32`.
+
+### Performance
+
+- `bytes_to_response` now slices the cached response body zero-copy via
+  `Bytes::slice` instead of copying it into a second `Vec<u8>`, and pre-sizes
+  the decoded `HeaderMap`.
+- Pre-allocated the filtered header `Vec` and hashed key `String` in
+  `hash_request`, and stored `CacheKeySource::Header` as a parsed `HeaderName`.
+- Disabled default features on the `axum` library dependency and trimmed
+  dev-dependency `tokio` features.
+
+### Changed
+
+- Removed spurious `T: Clone + Debug` bounds from `IdempotentLayer` and
+  `IdempotentService` via `PhantomData<fn() -> T>`.
+
 ## [0.6.0] - 2026-11-01
 
 ### Breaking

@@ -41,7 +41,7 @@ The correct order is:
 
 ## Example
 
-```rust
+```rust,no_run
 use std::sync::Arc;
 use axum::{Router, routing::post};
 use ruts::{CookieOptions, SessionLayer};
@@ -77,6 +77,21 @@ async fn process_payment() -> &'static str {
 }
 ```
 
+### LayeredStore Policies
+
+When the `layered-store` feature is enabled and you back your sessions with `ruts::store::layered::LayeredStore`, you can control which tier(s) store cached responses using `LayeredCachePolicy`:
+
+- `LayeredCachePolicy::hot_cache_ttl(secs)` — persist in cold for the response TTL and cap the hot cache TTL.
+- `LayeredCachePolicy::ColdOnly` — persist in cold only without touching the hot store.
+- `LayeredCachePolicy::HotOnly` — cache in hot only without touching the cold store.
+
+```rust,ignore
+use axum_idempotent::{IdempotentLayer, IdempotentOptions, LayeredCachePolicy};
+
+let layer = IdempotentLayer::<MyLayeredStore>::new(IdempotentOptions::default().expire_after(300))
+    .with_layered_policy(LayeredCachePolicy::HotOnly);
+```
+
 ## Default Behavior
 
 `axum-idempotent` is configured with safe defaults to prevent common issues.
@@ -108,7 +123,7 @@ This list is a preset, not a policy: add to it with `ignore_response_status_code
 
 ### Ignored Headers
 
-In hashing mode, common, the following request-specific headers  are ignored by default to ensure that requests from different clients are treated as identical if the core parameters are the same. This does not apply when using use_idempotency_key_header.
+In hashing mode, the following request-specific headers are ignored by default to ensure that requests from different clients are treated as identical if the core parameters are the same. This does not apply when using `use_idempotency_key_header`.
 
 `accept`, `accept-encoding` and `accept-language` are **not** on this list: they choose which representation a handler returns, so a response cached for one client would otherwise be replayed to a client that asked for a different one.
 
