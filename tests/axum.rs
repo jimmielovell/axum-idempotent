@@ -77,7 +77,7 @@ mod tests {
                 "/app-field",
                 post(|session: Session<MokaStore>| async move {
                     session
-                        .set("user", &String::from("alice"), Ttl::new(60).unwrap(), None)
+                        .set("user", &String::from("alice"), Ttl::new(60).unwrap())
                         .await
                         .unwrap();
                     "stored"
@@ -542,5 +542,391 @@ mod tests {
 
         assert_eq!(counter.load(Ordering::SeqCst), 2); // Counter incremented again.
         assert_eq!(response2.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn test_expire_after_zero_disables_caching() {
+        let options = IdempotentOptions::default().expire_after(0);
+        let (app, counter) = create_test_app(options);
+        let session_cookie = establish_session(&app, None).await;
+
+        for expected in 1..=2 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/test")
+                        .method("POST")
+                        .header("cookie", session_cookie.clone())
+                        .body(Body::from("same"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert!(response.headers().get("idempotency-replayed").is_none());
+            assert_eq!(counter.load(Ordering::SeqCst), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ignore_header_with_multiple_values_replays() {
+        let env_header = HeaderName::from_static("x-env");
+        let options = IdempotentOptions::default()
+            .ignore_header_with_value(
+                env_header.clone(),
+                axum::http::HeaderValue::from_static("dev"),
+            )
+            .ignore_header_with_value(env_header, axum::http::HeaderValue::from_static("staging"));
+        let (app, counter) = create_test_app(options);
+        let session_cookie = establish_session(&app, None).await;
+
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/test")
+                    .method("POST")
+                    .header("cookie", session_cookie.clone())
+                    .header("x-env", "dev")
+                    .body(Body::from("same"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+        let replay = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/test")
+                    .method("POST")
+                    .header("cookie", session_cookie.clone())
+                    .header("x-env", "staging")
+                    .body(Body::from("same"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            replay.headers().get("idempotency-replayed").unwrap(),
+            "true"
+        );
+
+        app.oneshot(
+            Request::builder()
+                .uri("/test")
+                .method("POST")
+                .header("cookie", session_cookie)
+                .header("x-env", "prod")
+                .body(Body::from("same"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(feature = "layered-store")]
+    mod layered_tests {
+        use super::*;
+        use axum_idempotent::LayeredCachePolicy;
+        use ruts::Id;
+        use ruts::store::layered::LayeredStore;
+        use ruts::store::{Error, HotCacheTtlMap, LayeredColdStore, SessionMap, SessionStore};
+        use serde::Serialize;
+        use serde::de::DeserializeOwned;
+        use std::sync::Mutex;
+
+        type RecordedWrite = (String, Ttl, Option<Ttl>);
+
+        #[derive(Clone, Default)]
+        struct RecordingCold {
+            writes: Arc<Mutex<Vec<RecordedWrite>>>,
+        }
+
+        impl SessionStore for RecordingCold {
+            type WriteTtl = Ttl;
+
+            async fn get<T: Send + Sync + DeserializeOwned>(
+                &self,
+                _session_id: &Id,
+                _field: &str,
+            ) -> Result<Option<T>, Error> {
+                Ok(None)
+            }
+
+            async fn get_all(&self, _session_id: &Id) -> Result<Option<SessionMap>, Error> {
+                Ok(None)
+            }
+
+            async fn set<T: Send + Sync + Serialize>(
+                &self,
+                _session_id: &Id,
+                field: &str,
+                _value: &T,
+                field_ttl: impl Into<Ttl> + Send,
+            ) -> Result<(), Error> {
+                self.writes
+                    .lock()
+                    .unwrap()
+                    .push((field.to_string(), field_ttl.into(), None));
+                Ok(())
+            }
+
+            async fn set_and_rename<T: Send + Sync + Serialize>(
+                &self,
+                _old: &Id,
+                _new: &Id,
+                field: &str,
+                _value: &T,
+                field_ttl: impl Into<Ttl> + Send,
+            ) -> Result<(), Error> {
+                self.writes
+                    .lock()
+                    .unwrap()
+                    .push((field.to_string(), field_ttl.into(), None));
+                Ok(())
+            }
+
+            async fn rename_session_id(&self, _old: &Id, _new: &Id) -> Result<bool, Error> {
+                Ok(false)
+            }
+
+            async fn remove(&self, _session_id: &Id, _field: &str) -> Result<bool, Error> {
+                Ok(false)
+            }
+
+            async fn delete(&self, _session_id: &Id) -> Result<bool, Error> {
+                Ok(false)
+            }
+
+            async fn expire_field(
+                &self,
+                _session_id: &Id,
+                _field: &str,
+                _ttl: Ttl,
+            ) -> Result<bool, Error> {
+                Ok(false)
+            }
+        }
+
+        impl LayeredColdStore for RecordingCold {
+            async fn get_all_with_meta(
+                &self,
+                _session_id: &Id,
+            ) -> Result<Option<(SessionMap, HotCacheTtlMap)>, Error> {
+                Ok(None)
+            }
+
+            async fn set_raw_with_meta(
+                &self,
+                _session_id: &Id,
+                field: &str,
+                _value: &[u8],
+                field_ttl: Ttl,
+                hot_cache_ttl: Option<Ttl>,
+            ) -> Result<(), Error> {
+                self.writes
+                    .lock()
+                    .unwrap()
+                    .push((field.to_string(), field_ttl, hot_cache_ttl));
+                Ok(())
+            }
+
+            async fn set_and_rename_raw_with_meta(
+                &self,
+                _old: &Id,
+                _new: &Id,
+                field: &str,
+                _value: &[u8],
+                field_ttl: Ttl,
+                hot_cache_ttl: Option<Ttl>,
+            ) -> Result<(), Error> {
+                self.writes
+                    .lock()
+                    .unwrap()
+                    .push((field.to_string(), field_ttl, hot_cache_ttl));
+                Ok(())
+            }
+        }
+
+        type TestLayeredStore = LayeredStore<MokaStore, RecordingCold>;
+
+        fn layered_app(
+            policy: LayeredCachePolicy,
+        ) -> (Router, MokaStore, RecordingCold, Arc<AtomicU64>) {
+            let hot = MokaStore::builder().build();
+            let cold = RecordingCold::default();
+            let store = Arc::new(LayeredStore::new(hot.clone(), cold.clone()));
+            let counter = Arc::new(AtomicU64::new(0));
+            let c = counter.clone();
+
+            let options = IdempotentOptions::default()
+                .use_idempotency_key_header(Some("idempotency-key"), false)
+                .expire_after(60);
+            let idempotent_layer =
+                IdempotentLayer::<TestLayeredStore>::new(options).with_layered_policy(policy);
+            let session_layer = SessionLayer::new(store).with_cookie_options(
+                CookieOptions::build()
+                    .name("session")
+                    .max_age(120)
+                    .path("/"),
+            );
+
+            let app = Router::new()
+                .route(
+                    "/init",
+                    post(|session: Session<TestLayeredStore>| async move {
+                        session
+                            .set("user", &"alice", Ttl::new(60).unwrap().hot_only())
+                            .await
+                            .unwrap();
+                        "ok"
+                    }),
+                )
+                .route(
+                    "/op",
+                    post(move || {
+                        let c = c.clone();
+                        async move { format!("res-{}", c.fetch_add(1, Ordering::SeqCst)) }
+                    }),
+                )
+                .layer(idempotent_layer)
+                .layer(session_layer)
+                .layer(CookieManagerLayer::new());
+
+            (app, hot, cold, counter)
+        }
+
+        async fn init_layered_session(app: &Router) -> axum::http::HeaderValue {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/init")
+                        .method("POST")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            get_session_cookie(&res)
+        }
+
+        #[tokio::test]
+        async fn test_layered_hot_only_never_writes_cold_and_replays() {
+            let (app, _hot, cold, counter) = layered_app(LayeredCachePolicy::HotOnly);
+            let cookie = init_layered_session(&app).await;
+
+            let res1 = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/op")
+                        .method("POST")
+                        .header("cookie", cookie.clone())
+                        .header("idempotency-key", "k1")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(res1.headers().get("idempotency-replayed").is_none());
+            assert_eq!(counter.load(Ordering::SeqCst), 1);
+            assert!(
+                cold.writes.lock().unwrap().is_empty(),
+                "HotOnly policy must not write to the cold store"
+            );
+
+            let res2 = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/op")
+                        .method("POST")
+                        .header("cookie", cookie)
+                        .header("idempotency-key", "k1")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res2.headers().get("idempotency-replayed").unwrap(), "true");
+            assert_eq!(counter.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn test_layered_cold_only_skips_hot_and_marks_cold_never_cache() {
+            let (app, _hot, cold, _counter) = layered_app(LayeredCachePolicy::ColdOnly);
+            let cookie = init_layered_session(&app).await;
+
+            app.oneshot(
+                Request::builder()
+                    .uri("/op")
+                    .method("POST")
+                    .header("cookie", cookie)
+                    .header("idempotency-key", "k-cold")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+            let writes = cold.writes.lock().unwrap().clone();
+            assert_eq!(
+                writes,
+                vec![(
+                    "idem:k-cold".to_string(),
+                    Ttl::new(60).unwrap(),
+                    Some(Ttl::ZERO),
+                )]
+            );
+        }
+
+        #[tokio::test]
+        async fn test_layered_hot_cache_ttl_caps_hot_ttl() {
+            let (app, _hot, cold, counter) = layered_app(LayeredCachePolicy::hot_cache_ttl(15));
+            let cookie = init_layered_session(&app).await;
+
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/op")
+                        .method("POST")
+                        .header("cookie", cookie.clone())
+                        .header("idempotency-key", "k-capped")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            let writes = cold.writes.lock().unwrap().clone();
+            assert_eq!(
+                writes,
+                vec![(
+                    "idem:k-capped".to_string(),
+                    Ttl::new(60).unwrap(),
+                    Some(Ttl::new(15).unwrap()),
+                )]
+            );
+
+            // Second request replays from hot cache.
+            let res2 = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/op")
+                        .method("POST")
+                        .header("cookie", cookie)
+                        .header("idempotency-key", "k-capped")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res2.headers().get("idempotency-replayed").unwrap(), "true");
+            assert_eq!(counter.load(Ordering::SeqCst), 1);
+        }
     }
 }
