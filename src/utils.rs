@@ -1,10 +1,14 @@
 use crate::config::{CacheKeySource, IdempotentOptions};
-use axum::body::{Body, HttpBody, to_bytes};
+use axum::body::{Body, Bytes, HttpBody, to_bytes};
 use axum::extract::Request;
+use axum::http::header::{InvalidHeaderName, InvalidHeaderValue};
+use axum::http::status::InvalidStatusCode;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use blake3::Hasher;
 use std::error::Error;
+use std::fmt;
+use std::ops::Range;
 
 /// Prefix applied to every session field this middleware writes.
 const SESSION_FIELD_PREFIX: &str = "idem:";
@@ -30,6 +34,33 @@ const VERSION_LEN: usize = 1;
 const STATUS_LEN: usize = 2;
 const COUNT_LEN: usize = 4;
 const LENGTH_LEN: usize = 4;
+
+#[derive(Debug)]
+pub(crate) enum DecodeError {
+    Overflow,
+    Truncated,
+    TrailingBytes,
+    UnsupportedVersion(u8),
+    InvalidStatus(InvalidStatusCode),
+    InvalidHeaderName(InvalidHeaderName),
+    InvalidHeaderValue(InvalidHeaderValue),
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Overflow => f.write_str("cached response length overflowed"),
+            Self::Truncated => f.write_str("cached response ended early"),
+            Self::TrailingBytes => f.write_str("cached response has trailing bytes"),
+            Self::UnsupportedVersion(v) => write!(f, "unsupported cached response format: {v}"),
+            Self::InvalidStatus(e) => write!(f, "invalid cached status code: {e}"),
+            Self::InvalidHeaderName(e) => write!(f, "invalid cached header name: {e}"),
+            Self::InvalidHeaderValue(e) => write!(f, "invalid cached header value: {e}"),
+        }
+    }
+}
+
+impl Error for DecodeError {}
 
 /// Feeds one length-prefixed field into the hash.
 fn hash_field(hasher: &mut Hasher, field: &[u8]) {
@@ -98,8 +129,10 @@ pub(crate) async fn hash_request(
             ))));
         };
 
-        let key = format!("{SESSION_FIELD_PREFIX}{key}");
-        return Ok((req, Some(key)));
+        let mut namespaced = String::with_capacity(SESSION_FIELD_PREFIX.len() + key.len());
+        namespaced.push_str(SESSION_FIELD_PREFIX);
+        namespaced.push_str(key);
+        return Ok((req, Some(namespaced)));
     }
 
     let mut hasher = Hasher::new();
@@ -110,20 +143,22 @@ pub(crate) async fn hash_request(
     hash_field(&mut hasher, target.as_bytes());
 
     if !options.ignore_all_headers {
-        // Collect and sort headers for consistent ordering
-        let mut headers: Vec<_> = req
-            .headers()
-            .iter()
-            .filter(|(name, value)| {
-                if options.ignored_req_headers.contains(*name) {
-                    return false;
-                }
-                if let Some(ignored_value) = options.ignored_header_values.get(*name) {
-                    return value != ignored_value;
-                }
-                true
-            })
-            .collect();
+        // Collect and sort headers for consistent ordering.
+        let mut headers = Vec::with_capacity(req.headers().len());
+        for (name, value) in req.headers() {
+            if options.ignored_req_headers.contains(name) {
+                continue;
+            }
+            if options
+                .ignored_header_values
+                .get_all(name)
+                .iter()
+                .any(|ignored| ignored == value)
+            {
+                continue;
+            }
+            headers.push((name, value));
+        }
 
         headers.sort_by(|(a_name, _), (b_name, _)| a_name.as_str().cmp(b_name.as_str()));
 
@@ -136,7 +171,7 @@ pub(crate) async fn hash_request(
     if !options.ignore_body {
         let (parts, body) = req.into_parts();
 
-        // A body already known to be over the limit is forwarded untouched
+        // A body already known to be over the limit is forwarded untouched.
         if body
             .size_hint()
             .upper()
@@ -154,10 +189,12 @@ pub(crate) async fn hash_request(
         req = Request::from_parts(parts, Body::from(body_bytes));
     }
 
-    Ok((
-        req,
-        Some(format!("{}{}", SESSION_FIELD_PREFIX, hasher.finalize())),
-    ))
+    let hex = hasher.finalize().to_hex();
+    let mut key = String::with_capacity(SESSION_FIELD_PREFIX.len() + hex.len());
+    key.push_str(SESSION_FIELD_PREFIX);
+    key.push_str(hex.as_str());
+
+    Ok((req, Some(key)))
 }
 
 /// Serializes a response for caching, returning it alongside the bytes to store.
@@ -169,18 +206,24 @@ pub(crate) async fn response_to_bytes(
     max_size: usize,
 ) -> (Response, Option<Vec<u8>>) {
     let (parts, body) = res.into_parts();
+    // Lengths are encoded as u32 in the cache format.
+    let effective_max_size = max_size.min(u32::MAX as usize);
 
     // Only a response of known length is read. Reading a stream here would withhold it
     // from the client until it ended, which for an open-ended stream never happens.
     if !body
         .size_hint()
         .upper()
-        .is_some_and(|size| size <= max_size as u64)
+        .is_some_and(|size| size <= effective_max_size as u64)
     {
         return (Response::from_parts(parts, body), None);
     }
 
-    let body_bytes = match to_bytes(body, max_size).await {
+    let Ok(header_count) = u32::try_from(parts.headers.len()) else {
+        return (Response::from_parts(parts, body), None);
+    };
+
+    let body_bytes = match to_bytes(body, effective_max_size).await {
         Ok(bytes) => bytes,
         // The body is partially consumed, so there is nothing left to send.
         Err(err) => {
@@ -207,14 +250,19 @@ pub(crate) async fn response_to_bytes(
 
     result.push(CACHE_FORMAT_VERSION);
     result.extend_from_slice(&parts.status.as_u16().to_be_bytes());
-    result.extend_from_slice(&(headers.len() as u32).to_be_bytes());
+    result.extend_from_slice(&header_count.to_be_bytes());
 
     for (name, value) in headers {
-        write_field(&mut result, name.as_str().as_bytes());
-        write_field(&mut result, value.as_bytes());
+        if !write_field(&mut result, name.as_str().as_bytes())
+            || !write_field(&mut result, value.as_bytes())
+        {
+            return (Response::from_parts(parts, Body::from(body_bytes)), None);
+        }
     }
 
-    write_field(&mut result, &body_bytes);
+    if !write_field(&mut result, &body_bytes) {
+        return (Response::from_parts(parts, Body::from(body_bytes)), None);
+    }
 
     (
         Response::from_parts(parts, Body::from(body_bytes)),
@@ -222,55 +270,68 @@ pub(crate) async fn response_to_bytes(
     )
 }
 
-fn write_field(out: &mut Vec<u8>, field: &[u8]) {
-    out.extend_from_slice(&(field.len() as u32).to_be_bytes());
+fn write_field(out: &mut Vec<u8>, field: &[u8]) -> bool {
+    let Ok(len) = u32::try_from(field.len()) else {
+        return false;
+    };
+    out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(field);
+    true
 }
 
-/// Reads a cached response
+/// Reads a cached response.
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, len: usize) -> Result<&'a [u8], Box<dyn Error + Send + Sync>> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or("Cached response length overflowed")?;
-        let field = self
-            .bytes
-            .get(self.pos..end)
-            .ok_or("Cached response ended early")?;
+    fn take_range(&mut self, len: usize) -> Result<Range<usize>, DecodeError> {
+        let end = self.pos.checked_add(len).ok_or(DecodeError::Overflow)?;
+        if end > self.bytes.len() {
+            return Err(DecodeError::Truncated);
+        }
 
+        let range = self.pos..end;
         self.pos = end;
-        Ok(field)
+        Ok(range)
     }
 
-    fn take_u8(&mut self) -> Result<u8, Box<dyn Error + Send + Sync>> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8], DecodeError> {
+        let range = self.take_range(len)?;
+        Ok(&self.bytes[range])
+    }
+
+    fn take_u8(&mut self) -> Result<u8, DecodeError> {
         Ok(self.take(VERSION_LEN)?[0])
     }
 
-    fn take_u16(&mut self) -> Result<u16, Box<dyn Error + Send + Sync>> {
+    fn take_u16(&mut self) -> Result<u16, DecodeError> {
         let bytes = self.take(STATUS_LEN)?;
         Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
     }
 
-    fn take_u32(&mut self) -> Result<u32, Box<dyn Error + Send + Sync>> {
+    fn take_u32(&mut self) -> Result<u32, DecodeError> {
         let bytes = self.take(LENGTH_LEN)?;
         Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    /// Reads one length-prefixed field.
-    fn take_field(&mut self) -> Result<&'a [u8], Box<dyn Error + Send + Sync>> {
+    /// Reads one length-prefixed field slice.
+    fn take_field(&mut self) -> Result<&'a [u8], DecodeError> {
         let len = self.take_u32()? as usize;
         self.take(len)
     }
+
+    /// Reads one length-prefixed field and returns its byte range for zero-copy slicing.
+    fn take_field_range(&mut self) -> Result<Range<usize>, DecodeError> {
+        let len = self.take_u32()? as usize;
+        self.take_range(len)
+    }
 }
 
-/// Deserialize bytes back into a `axum::response::Response`.
-pub(crate) fn bytes_to_response(bytes: Vec<u8>) -> Result<Response, Box<dyn Error + Send + Sync>> {
+/// Deserializes cached bytes back into an [`axum::response::Response`].
+pub(crate) fn bytes_to_response(bytes: Vec<u8>) -> Result<Response, DecodeError> {
+    let bytes = Bytes::from(bytes);
     let mut reader = Reader {
         bytes: &bytes,
         pos: 0,
@@ -278,22 +339,31 @@ pub(crate) fn bytes_to_response(bytes: Vec<u8>) -> Result<Response, Box<dyn Erro
 
     let version = reader.take_u8()?;
     if version != CACHE_FORMAT_VERSION {
-        return Err(format!("Unsupported cached response format: {version}").into());
+        return Err(DecodeError::UnsupportedVersion(version));
     }
 
-    let status_code = StatusCode::from_u16(reader.take_u16()?)?;
+    let status_code =
+        StatusCode::from_u16(reader.take_u16()?).map_err(DecodeError::InvalidStatus)?;
 
-    let header_count = reader.take_u32()?;
-    let mut headers = HeaderMap::new();
+    let header_count = reader.take_u32()? as usize;
+    // Cap initial allocation so a corrupted count cannot trigger an OOM.
+    let mut headers = HeaderMap::with_capacity(header_count.min(bytes.len() / (2 * LENGTH_LEN)));
 
     for _ in 0..header_count {
-        let name = HeaderName::from_bytes(reader.take_field()?)?;
-        let value = HeaderValue::from_bytes(reader.take_field()?)?;
+        let name =
+            HeaderName::from_bytes(reader.take_field()?).map_err(DecodeError::InvalidHeaderName)?;
+        let value = HeaderValue::from_bytes(reader.take_field()?)
+            .map_err(DecodeError::InvalidHeaderValue)?;
 
         headers.append(name, value);
     }
 
-    let mut response = Response::new(Body::from(reader.take_field()?.to_vec()));
+    let body_range = reader.take_field_range()?;
+    if reader.pos != bytes.len() {
+        return Err(DecodeError::TrailingBytes);
+    }
+
+    let mut response = Response::new(Body::from(bytes.slice(body_range)));
     *response.status_mut() = status_code;
     *response.headers_mut() = headers;
 
@@ -356,7 +426,11 @@ mod tests {
         assert_ne!(hash, hash3, "Different body should produce different hash");
     }
 
-    async fn hashed_key(uri: &str, headers: &[(&str, &str)]) -> Option<String> {
+    async fn hashed_key_with(
+        uri: &str,
+        headers: &[(&str, &str)],
+        options: &IdempotentOptions,
+    ) -> Option<String> {
         let mut req = Request::builder()
             .method(Method::POST)
             .uri(uri)
@@ -370,10 +444,28 @@ mod tests {
             );
         }
 
-        hash_request(req, &IdempotentOptions::default())
-            .await
-            .unwrap()
-            .1
+        hash_request(req, options).await.unwrap().1
+    }
+
+    async fn hashed_key(uri: &str, headers: &[(&str, &str)]) -> Option<String> {
+        hashed_key_with(uri, headers, &IdempotentOptions::default()).await
+    }
+
+    #[tokio::test]
+    async fn test_ignore_header_with_multiple_values() {
+        let name = HeaderName::from_static("x-env");
+        let options = IdempotentOptions::default()
+            .ignore_header_with_value(name.clone(), HeaderValue::from_static("dev"))
+            .ignore_header_with_value(name, HeaderValue::from_static("staging"));
+
+        let baseline = hashed_key_with("/test", &[], &options).await;
+        let with_dev = hashed_key_with("/test", &[("x-env", "dev")], &options).await;
+        let with_staging = hashed_key_with("/test", &[("x-env", "staging")], &options).await;
+        let with_prod = hashed_key_with("/test", &[("x-env", "prod")], &options).await;
+
+        assert_eq!(with_dev, baseline);
+        assert_eq!(with_staging, baseline);
+        assert_ne!(with_prod, baseline);
     }
 
     #[tokio::test]
@@ -860,6 +952,22 @@ mod tests {
                 "a cached response truncated to {len} bytes should not decode"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_trailing_bytes_in_cached_response_is_an_error() {
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .body(Body::from("body"))
+            .unwrap();
+
+        let (_, mut bytes) = serialize(response).await;
+        bytes.push(0x00);
+
+        assert!(matches!(
+            bytes_to_response(bytes),
+            Err(DecodeError::TrailingBytes)
+        ));
     }
 
     #[test]
