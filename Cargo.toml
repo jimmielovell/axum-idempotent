@@ -1,12 +1,11 @@
 [package]
 name = "axum-idempotent"
 description = "A middleware for handling idempotent requests in axum applications."
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.85.0"
 authors = ["Jimmie Lovell <jimmieomlovell@gmail.com>"]
 license = "MIT"
-homepage = "https://github.com/jimmielovell/axum-idempotent"
 keywords = ["idempotency", "sessions", "axum"]
 categories = ["network-programming", "web-programming"]
 repository = "https://github.com/jimmielovell/axum-idempotent"
@@ -17,19 +16,21 @@ readme = "README.md"
 layered-store = ["ruts/layered-store"]
 
 [dependencies]
-axum = { version = "0.8.9" }
-blake3 = "1.8.7"
+axum = { version = "0.8.9", default-features = false }
+blake3 = "1.8.8"
 http-body-util = "0.1.5"
 tower-service = "0.3.3"
 tower-layer = "0.3.3"
 tracing = "0.1.44"
-ruts = "0.13.0"
+ruts = "0.14.0"
 serde_bytes = "0.11.19"
 
 [dev-dependencies]
-ruts = { version = "0.13.0", features = ["moka-store"] }
+axum = "0.8.9"
+ruts = { version = "0.14.0", features = ["moka-store"] }
+serde = "1.0"
 tower-cookies = "0.11.0"
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "time"] }
 tower = "0.5.3"
 futures-util = "0.3.34"
 
